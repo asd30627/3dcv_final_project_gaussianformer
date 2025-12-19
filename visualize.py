@@ -224,7 +224,7 @@ if __name__ == '__main__':
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--vis-occ', action='store_true', default=False)
     parser.add_argument('--vis-gaussian', action='store_true', default=False)
-    parser.add_argument('--vis_gaussian_topdown', action='store_true', default=False)
+    parser.add_argument('--vis-gaussian-topdown', action='store_true', default=False)
     parser.add_argument('--vis-index', type=int, nargs='+', default=[])
     parser.add_argument('--num-samples', type=int, default=1)
     parser.add_argument('--vis_scene_index', type=int, default=-1)

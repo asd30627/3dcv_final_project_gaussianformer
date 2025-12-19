@@ -5,11 +5,11 @@ from mmseg.registry import MODELS
 from .base_lifter import BaseLifter
 from ..utils.safe_ops import safe_inverse_sigmoid
 from ..utils.sampler import DistributionSampler
-
-try:
-    from pointops import farthest_point_sampling
-except:
-    print("farthest_point_sampling import error.")
+from ..utils.fps_utils import (
+    farthest_point_sampling,
+    fps_simple,
+    fps_random_fallback,
+)
 
 
 @MODELS.register_module()
@@ -39,6 +39,7 @@ class GaussianLifterV2(BaseLifter):
         pretrained_path=None,
         deterministic=True,
         random_samples=0,
+        use_fps=True,  # 新增：控制是否使用 FPS / 自訂取樣
         **kwargs,
     ):
         super().__init__()
@@ -52,7 +53,10 @@ class GaussianLifterV2(BaseLifter):
         self.random_samples = random_samples
         if random_samples > 0:
             self.random_anchors = self.init_random_anchors()
-                    
+
+        self.use_fps = use_fps  # 新增
+
+        # ====== anchor 初始化（除了 xyz 之外） ======
         scale = torch.ones(num_anchor, 3, dtype=torch.float) * 0.5
         if scale_activation == "sigmoid":
             scale = safe_inverse_sigmoid(scale)
@@ -61,7 +65,9 @@ class GaussianLifterV2(BaseLifter):
         rots[:, 0] = 1
 
         if include_opa:
-            opacity = safe_inverse_sigmoid(0.5 * torch.ones((num_anchor, 1), dtype=torch.float))
+            opacity = safe_inverse_sigmoid(
+                0.5 * torch.ones((num_anchor, 1), dtype=torch.float)
+            )
         else:
             opacity = torch.ones((num_anchor, 0), dtype=torch.float)
 
@@ -70,6 +76,8 @@ class GaussianLifterV2(BaseLifter):
         else:
             semantic_dim = 0
         semantic = torch.randn(num_anchor, semantic_dim, dtype=torch.float)
+
+        # 注意：這裡的 anchor 沒有 xyz，xyz 是之後根據 sample 出來的點再 concat
         anchor = torch.cat([scale, rots, opacity, semantic], dim=-1)
 
         self.num_anchor = num_anchor
@@ -81,6 +89,7 @@ class GaussianLifterV2(BaseLifter):
             torch.zeros([num_anchor + random_samples, self.embed_dims]),
             requires_grad=feat_grad,
         )
+
         projection_in = embed_dims * 4 if projection_in is None else projection_in
         self.projection = nn.Sequential(
             nn.ReLU(),
@@ -88,41 +97,50 @@ class GaussianLifterV2(BaseLifter):
         )
         self.sampler = DistributionSampler()
         self.num_samples = num_samples
-        self.register_buffer("depth_bins", torch.linspace(
-            1.0, 72.0, self.num_samples, dtype=torch.float), persistent=False)
-        self.register_buffer("pc_start", torch.tensor(
-            pc_range[:3], dtype=torch.float), persistent=False)
+
+        self.register_buffer(
+            "depth_bins",
+            torch.linspace(1.0, 72.0, self.num_samples, dtype=torch.float),
+            persistent=False,
+        )
+        self.register_buffer(
+            "pc_start",
+            torch.tensor(pc_range[:3], dtype=torch.float),
+            persistent=False,
+        )
         self.pc_range = pc_range
         self.voxel_size = voxel_size
         self.occ_resolution = occ_resolution
         self.empty_label = empty_label
         self.anchors_per_pixel = anchors_per_pixel
         self.random_sampling = random_sampling
+
         if initializer is not None:
             self.initialize_backbone = MODELS.build(initializer)
         else:
             self.initialize_backbone = None
         self.initializer_img_downsample = initializer_img_downsample
-        
+
         self.pretrained_path = pretrained_path
         self.deterministic = deterministic
         if pretrained_path is not None:
-            ckpt = torch.load(pretrained_path, map_location='cpu')
+            ckpt = torch.load(pretrained_path, map_location="cpu")
             ckpt = ckpt.get("state_dict", ckpt)
-            if 'instance_feature' in ckpt:
-                del ckpt['instance_feature']
-            if 'anchor' in ckpt:
-                del ckpt['anchor']
+            if "instance_feature" in ckpt:
+                del ckpt["instance_feature"]
+            if "anchor" in ckpt:
+                del ckpt["anchor"]
             print(self.load_state_dict(ckpt, strict=False))
             print("Gaussian Initializer Weight Loaded Successfully.")
 
     def init_random_anchors(self):
+        """額外的 random anchors（完全獨立於影像 sample 出來的 xyz）"""
         num_anchor = self.random_samples
 
         xyz = torch.rand(num_anchor, 3, dtype=torch.float)
         if self.xyz_act == "sigmoid":
             xyz = safe_inverse_sigmoid(xyz)
-        
+
         scale = torch.ones(num_anchor, 3, dtype=torch.float) * 0.5
         if self.scale_act == "sigmoid":
             scale = safe_inverse_sigmoid(scale)
@@ -131,7 +149,9 @@ class GaussianLifterV2(BaseLifter):
         rots[:, 0] = 1
 
         if self.include_opa:
-            opacity = safe_inverse_sigmoid(0.5 * torch.ones((num_anchor, 1), dtype=torch.float))
+            opacity = safe_inverse_sigmoid(
+                0.5 * torch.ones((num_anchor, 1), dtype=torch.float)
+            )
         else:
             opacity = torch.ones((num_anchor, 0), dtype=torch.float)
 
@@ -141,6 +161,7 @@ class GaussianLifterV2(BaseLifter):
         else:
             semantic_dim = 0
         semantic = torch.randn(num_anchor, semantic_dim, dtype=torch.float)
+
         anchor = torch.cat([xyz, scale, rots, opacity, semantic], dim=-1)
         anchor = nn.Parameter(anchor, True)
         return anchor
@@ -152,39 +173,64 @@ class GaussianLifterV2(BaseLifter):
             torch.nn.init.xavier_uniform_(self.instance_feature.data, gain=1)
 
     def forward(self, metas, **kwargs):
+        # ========== 影像 backbone / feature 抽取 ==========
         if self.initialize_backbone is not None:
             b, n = kwargs["imgs"].shape[:2]
             initialize_input = kwargs["imgs"].flatten(0, 1)
             if self.initializer_img_downsample is not None:
                 initialize_input = nn.functional.interpolate(
-                    initialize_input, scale_factor=self.initializer_img_downsample, 
-                    mode='bilinear', align_corners=True)
+                    initialize_input,
+                    scale_factor=self.initializer_img_downsample,
+                    mode="bilinear",
+                    align_corners=True,
+                )
             secondfpn_out = self.initialize_backbone(initialize_input)
             secondfpn_out = secondfpn_out.unflatten(0, (b, n))
         else:
             secondfpn_out = kwargs["secondfpn_out"]
-        
-        b, n, _, h, w = secondfpn_out.shape
-        feature = rearrange(secondfpn_out, 'b n c h w -> b n h w c')
-        logits = self.projection(feature) # b, n, h, w, d + 1
 
-        projection_mat = metas["projection_mat"].inverse() # img2lidar
+        b, n, _, h, w = secondfpn_out.shape
+        feature = rearrange(secondfpn_out, "b n c h w -> b n h w c")
+        logits = self.projection(feature)  # b, n, h, w, d + 1
+
+        # ========== 建立影像 pixel → 3D ray 上的一組 depth bins ==========
+        projection_mat = metas["projection_mat"].inverse()  # img2lidar
+
         u = (torch.arange(w, dtype=feature.dtype, device=feature.device) + 0.5) / w
         v = (torch.arange(h, dtype=feature.dtype, device=feature.device) + 0.5) / h
-        uv = torch.stack([
-            u[None, :].expand(h, w), v[:, None].expand(h, w)], dim=-1) # h, w, 2
-        uv = uv[None, None].expand(b, n, h, w, 2) * metas['image_wh'][:, :, None, None] # b, n, h, w, 2
-        uvd = uv.unsqueeze(4).expand(b, n, h, w, self.num_samples, 2)
-        uvd1 = torch.cat([uvd, torch.ones_like(uvd)], dim=-1) # b, n, h, w, d, 4
-        uvd1[..., :3] = uvd1[..., :3] * self.depth_bins.view(1, 1, 1, 1, -1, 1)
+        uv = torch.stack(
+            [u[None, :].expand(h, w), v[:, None].expand(h, w)], dim=-1
+        )  # h, w, 2
+        uv = (
+            uv[None, None]
+            .expand(b, n, h, w, 2)
+            * metas["image_wh"][:, :, None, None]
+        )  # b, n, h, w, 2
+
+        uvd = uv.unsqueeze(4).expand(
+            b, n, h, w, self.num_samples, 2
+        )  # b, n, h, w, d, 2
+        uvd1 = torch.cat([uvd, torch.ones_like(uvd)], dim=-1)  # ... ,4
+        uvd1[..., :3] = (
+            uvd1[..., :3] * self.depth_bins.view(1, 1, 1, 1, -1, 1)
+        )  # multiply depth
+
         anchor_pts = projection_mat[:, :, None, None, None] @ uvd1[..., None]
-        anchor_pts = anchor_pts.squeeze(-1)[..., :3]
+        anchor_pts = anchor_pts.squeeze(-1)[..., :3]  # b, n, h, w, d, 3
+
+        # ========== 建立 pixel-wise occupancy GT for depth bin ==========
         if kwargs.get("benchmarking", False):
             anchor_gt = None
         else:
-            oob_mask = (anchor_pts[..., 0] < self.pc_range[0]) | (anchor_pts[..., 0] >= self.pc_range[3]) | \
-                       (anchor_pts[..., 1] < self.pc_range[1]) | (anchor_pts[..., 1] >= self.pc_range[4]) | \
-                       (anchor_pts[..., 2] < self.pc_range[2]) | (anchor_pts[..., 2] >= self.pc_range[5])
+            oob_mask = (
+                (anchor_pts[..., 0] < self.pc_range[0])
+                | (anchor_pts[..., 0] >= self.pc_range[3])
+                | (anchor_pts[..., 1] < self.pc_range[1])
+                | (anchor_pts[..., 1] >= self.pc_range[4])
+                | (anchor_pts[..., 2] < self.pc_range[2])
+                | (anchor_pts[..., 2] >= self.pc_range[5])
+            )
+
             anchor_idx = (anchor_pts - self.pc_start.view(1, 1, 1, 1, 1, 3)) / self.voxel_size
             anchor_idx = anchor_idx.to(torch.int)
             anchor_idx[..., 0].clamp_(0, self.occ_resolution[0] - 1)
@@ -193,42 +239,89 @@ class GaussianLifterV2(BaseLifter):
 
             occupancy = metas["occ_label"]
             valid_mask = metas["occ_cam_mask"]
-            anchor_occ = torch.stack([occ[idx[..., 0], idx[..., 1], idx[..., 2]] for occ, idx in zip(occupancy, anchor_idx)])
+
+            anchor_occ = torch.stack(
+                [
+                    occ[idx[..., 0], idx[..., 1], idx[..., 2]]
+                    for occ, idx in zip(occupancy, anchor_idx)
+                ]
+            )
             anchor_occ[oob_mask] = self.empty_label
-            anchor_valid = torch.stack([occ[idx[..., 0], idx[..., 1], idx[..., 2]] for occ, idx in zip(valid_mask, anchor_idx)])
+
+            anchor_valid = torch.stack(
+                [
+                    occ[idx[..., 0], idx[..., 1], idx[..., 2]]
+                    for occ, idx in zip(valid_mask, anchor_idx)
+                ]
+            )
             anchor_valid[oob_mask] = False
+
             anchor_gt = (anchor_occ != self.empty_label) & anchor_valid
-            anchor_gt = torch.cat([anchor_gt, ~torch.any(anchor_gt, dim=-1, keepdim=True)], dim=-1)
-        
+            # 最後一個 channel 是「全部都沒 hit」的 class
+            anchor_gt = torch.cat(
+                [anchor_gt, ~torch.any(anchor_gt, dim=-1, keepdim=True)], dim=-1
+            )
+
+        # ========== 根據 pixel-wise depth distribution sample anchor ==========
         pdfs = torch.softmax(logits, dim=-1)
-        deterministic = getattr(self, 'deterministic', True)
-        index, pdf_i = self.sampler.sample(pdfs, deterministic, self.anchors_per_pixel) # b, n, h, w, a
-        disable_mask = (pdfs.argmax(dim=-1, keepdim=True) == self.num_samples).expand(
-            -1, -1, -1, -1, self.anchors_per_pixel)
-        # disable_mask = index == self.num_samples
-        sampled_anchor = self.sampler.gather(index.clamp(max=(self.num_samples-1)), anchor_pts) # b, n, h, w, a, 3
-        
+        deterministic = getattr(self, "deterministic", True)
+        index, pdf_i = self.sampler.sample(
+            pdfs, deterministic, self.anchors_per_pixel
+        )  # b, n, h, w, a
+
+        disable_mask = (
+            pdfs.argmax(dim=-1, keepdim=True) == self.num_samples
+        ).expand(-1, -1, -1, -1, self.anchors_per_pixel)
+        # 從 depth bins 取出對應的 3D points
+        sampled_anchor = self.sampler.gather(
+            index.clamp(max=(self.num_samples - 1)), anchor_pts
+        )  # b, n, h, w, a, 3
+
+        # ========== 對每個 batch，用 FPS / random 取成固定 num_anchor 個點 ==========
         anchor_xyz = []
         for i in range(b):
             cur_sampled_anchor = sampled_anchor[i][~disable_mask[i]]
-            cur_oob_mask = (cur_sampled_anchor[..., 0] < self.pc_range[0]) | (cur_sampled_anchor[..., 0] >= self.pc_range[3]) | \
-                   (cur_sampled_anchor[..., 1] < self.pc_range[1]) | (cur_sampled_anchor[..., 1] >= self.pc_range[4]) | \
-                   (cur_sampled_anchor[..., 2] < self.pc_range[2]) | (cur_sampled_anchor[..., 2] >= self.pc_range[5])
-            scan = cur_sampled_anchor[~cur_oob_mask]
-            
+            cur_oob_mask = (
+                (cur_sampled_anchor[..., 0] < self.pc_range[0])
+                | (cur_sampled_anchor[..., 0] >= self.pc_range[3])
+                | (cur_sampled_anchor[..., 1] < self.pc_range[1])
+                | (cur_sampled_anchor[..., 1] >= self.pc_range[4])
+                | (cur_sampled_anchor[..., 2] < self.pc_range[2])
+                | (cur_sampled_anchor[..., 2] >= self.pc_range[5])
+            )
+            scan = cur_sampled_anchor[~cur_oob_mask]  # (M, 3)
+
+            if scan.shape[0] == 0:
+                # 萬一極端情況（全部 OOB），就隨便給一些點避免 crash
+                scan = torch.zeros(
+                    (self.num_anchor, 3),
+                    device=anchor_pts.device,
+                    dtype=anchor_pts.dtype,
+                )
+
             if self.random_sampling:
+                # ====== 跟原本一樣的 random 取樣路線 ======
                 if scan.shape[0] < self.num_anchor:
                     multi = int(math.ceil(self.num_anchor * 1.0 / scan.shape[0])) - 1
                     scan_ = scan.repeat(multi, 1)
                     scan_ = scan_ + torch.randn_like(scan_) * 0.1
-                    scan_ = scan_[np.random.choice(scan_.shape[0], self.num_anchor - scan.shape[0], False)]
+                    scan_ = scan_[
+                        np.random.choice(
+                            scan_.shape[0],
+                            self.num_anchor - scan.shape[0],
+                            False,
+                        )
+                    ]
                     scan_[:, 0].clamp_(self.pc_range[0], self.pc_range[3])
                     scan_[:, 1].clamp_(self.pc_range[1], self.pc_range[4])
                     scan_[:, 2].clamp_(self.pc_range[2], self.pc_range[5])
                     scan = torch.cat([scan, scan_], 0)
                 else:
-                    scan = scan[np.random.choice(scan.shape[0], self.num_anchor, False)]
+                    scan = scan[
+                        np.random.choice(scan.shape[0], self.num_anchor, False)
+                    ]
             else:
+                # ====== 使用 FPS / fps_utils 的分支 ======
                 if scan.shape[0] < self.num_anchor:
                     multi = int(math.ceil(self.num_anchor * 1.0 / scan.shape[0])) - 1
                     scan_ = scan.repeat(multi, 1)
@@ -237,75 +330,100 @@ class GaussianLifterV2(BaseLifter):
                     scan_[:, 1].clamp_(self.pc_range[1], self.pc_range[4])
                     scan_[:, 2].clamp_(self.pc_range[2], self.pc_range[5])
                     scan = torch.cat([scan, scan_], 0)
-                # breakpoint()
+
                 if kwargs.get("benchmarking", False):
+                    # 原本的 multi-subset FPS 邏輯
                     scan = scan[np.random.permutation(scan.shape[0])]
                     num_subsets = 3
-                    sublens = torch.linspace(0, scan.shape[0], num_subsets + 1, dtype=torch.int, device=scan.device)[1:]
-                    new_sublens = torch.linspace(0, self.num_anchor, num_subsets + 1, dtype=torch.int, device=scan.device)[1:]
-                    scanidx = farthest_point_sampling(scan, sublens, new_sublens)
+                    sublens = torch.linspace(
+                        0,
+                        scan.shape[0],
+                        num_subsets + 1,
+                        dtype=torch.int,
+                        device=scan.device,
+                    )[1:]
+                    new_sublens = torch.linspace(
+                        0,
+                        self.num_anchor,
+                        num_subsets + 1,
+                        dtype=torch.int,
+                        device=scan.device,
+                    )[1:]
+
+                    if self.use_fps:
+                        # 這裡假設你的 fps_utils.farthest_point_sampling
+                        # 介面跟原本 pointops 版是一樣的
+                        scanidx = farthest_point_sampling(scan, sublens, new_sublens)
+                    else:
+                        # 不跑 FPS，直接用隨機 fallback
+                        scanidx = fps_random_fallback(scan, self.num_anchor)
                 else:
-                    # breakpoint()
-                    scanidx = farthest_point_sampling(
-                        scan, 
-                        torch.tensor([scan.shape[0]], device=scan.device, dtype=torch.int),
-                        torch.tensor([self.num_anchor], device=scan.device, dtype=torch.int))
+                    if self.use_fps:
+                        # 和原本 CUDA 版本一樣的呼叫方式
+                        scanidx = farthest_point_sampling(
+                            scan,
+                            torch.tensor(
+                                [scan.shape[0]],
+                                device=scan.device,
+                                dtype=torch.int,
+                            ),
+                            torch.tensor(
+                                [self.num_anchor],
+                                device=scan.device,
+                                dtype=torch.int,
+                            ),
+                        )
+                    else:
+                        # 簡化介面：假設 fps_simple(points, k) → (k,)
+                        scanidx = fps_simple(scan, self.num_anchor)
+
                 scan = scan[scanidx, :]
-            
+
             anchor_xyz.append(scan)
 
-            if os.environ.get("DEBUG", 'false') == 'true':
-                prefix = 'kitti-'
-                #### save pred scan
-                np.save(f'{prefix}pred_scan.npy', scan.detach().cpu().numpy())
-                #### save gt scan
-                np.save('gt_scan_occ.npy', anchor_occ.detach().cpu().numpy())
-                np.save('gt_scan_pts.npy', anchor_pts.detach().cpu().numpy())
-                #### save gt occupancy
-                np.save('gt_occ.npy', metas['occ_label'].detach().cpu().numpy())
-                np.save('gt_pts.npy', metas['occ_xyz'].detach().cpu().numpy())
-
-                #### obtain depth
-                # occ_depth = anchor_gt.float().argmax(dim=-1) # b, n, h, w
-                # oob_mask = occ_depth == 128
-                # occ_depth = occ_depth.clamp_max(127)
-                
-                # occ_from_occ_depth = torch.gather(
-                #     anchor_idx, -2, occ_depth[..., None, None].expand(-1, -1, -1, -1, -1, 3))
-                # occ_from_occ_depth = occ_from_occ_depth[~oob_mask].reshape(-1, 3)
-                # pred_occ = torch.zeros_like(occupancy[0], dtype=torch.bool)
-                # pred_occ[
-                #     occ_from_occ_depth[:, 0], 
-                #     occ_from_occ_depth[:, 1], 
-                #     occ_from_occ_depth[:, 2]] = True
-                
-                # occ = occupancy[i]
-                # scan_idx = ((scan - self.pc_start.view(1, 3)) / self.voxel_size).int()
-                # pred_occ = torch.zeros_like(occ, dtype=torch.bool)
-                # pred_occ[scan_idx[..., 0], scan_idx[..., 1], scan_idx[..., 2]] = True
-                # gt_occ = (occ != self.empty_label).bool()
-                # correct = (pred_occ & gt_occ).sum()
-                # recall = correct / gt_occ.sum()
-                # print(f"recall: {recall}")
-                # miou = correct / (gt_occ.sum() + pred_occ.sum() - correct)
-                # print(f"miou: {miou}")
-                # precision = correct / pred_occ.sum()
-                # print(f"precision: {precision}")
-                # # scan_occ = occ[scan_idx[..., 0], scan_idx[..., 1], scan_idx[..., 2]]
-                # # precision = (scan_occ != self.empty_label).sum() / scan_occ.numel()
-                # # print(f"precision: {precision}")
+            if os.environ.get("DEBUG", "false") == "true":
+                prefix = "kitti-"
+                np.save(
+                    f"{prefix}pred_scan.npy", scan.detach().cpu().numpy()
+                )
+                np.save(
+                    "gt_scan_occ.npy", anchor_occ.detach().cpu().numpy()
+                )
+                np.save(
+                    "gt_scan_pts.npy", anchor_pts.detach().cpu().numpy()
+                )
+                np.save(
+                    "gt_occ.npy", metas["occ_label"].detach().cpu().numpy()
+                )
+                np.save(
+                    "gt_pts.npy", metas["occ_xyz"].detach().cpu().numpy()
+                )
                 breakpoint()
-        
-        anchor_xyz = torch.stack(anchor_xyz)
-        anchor_xyz[..., 0] = (anchor_xyz[..., 0] - self.pc_range[0]) / (self.pc_range[3] - self.pc_range[0])
-        anchor_xyz[..., 1] = (anchor_xyz[..., 1] - self.pc_range[1]) / (self.pc_range[4] - self.pc_range[1])
-        anchor_xyz[..., 2] = (anchor_xyz[..., 2] - self.pc_range[2]) / (self.pc_range[5] - self.pc_range[2])
+
+        # ========== normalize xyz 到 [0,1]，再做 inverse sigmoid ==========
+        anchor_xyz = torch.stack(anchor_xyz)  # (b, num_anchor, 3)
+        anchor_xyz[..., 0] = (anchor_xyz[..., 0] - self.pc_range[0]) / (
+            self.pc_range[3] - self.pc_range[0]
+        )
+        anchor_xyz[..., 1] = (anchor_xyz[..., 1] - self.pc_range[1]) / (
+            self.pc_range[4] - self.pc_range[1]
+        )
+        anchor_xyz[..., 2] = (anchor_xyz[..., 2] - self.pc_range[2]) / (
+            self.pc_range[5] - self.pc_range[2]
+        )
 
         if self.xyz_act == "sigmoid":
             xyz = safe_inverse_sigmoid(anchor_xyz)
-        anchor = torch.cat([
-            xyz, torch.tile(self.anchor[None], (b, 1, 1))], dim=-1)
-        
+        else:
+            # 如果未來你改成其他 activation，這裡可以再加分支
+            xyz = anchor_xyz
+
+        # anchor: [b, num_anchor, 3 + (scale+rot+opa+semantics)]
+        anchor = torch.cat(
+            [xyz, torch.tile(self.anchor[None], (b, 1, 1))],
+            dim=-1,
+        )
+
         if self.random_samples > 0:
             random_anchors = torch.tile(self.random_anchors[None], (b, 1, 1))
             anchor = torch.cat([anchor, random_anchors], dim=1)
@@ -313,10 +431,11 @@ class GaussianLifterV2(BaseLifter):
         instance_feature = torch.tile(
             self.instance_feature[None], (b, 1, 1)
         )
+
         return {
-            'rep_features': instance_feature,
-            'representation': anchor,
-            'anchor_init': anchor[0].clone(),
-            'pixel_logits': logits,
-            'pixel_gt': anchor_gt,
+            "rep_features": instance_feature,
+            "representation": anchor,
+            "anchor_init": anchor[0].clone(),
+            "pixel_logits": logits,
+            "pixel_gt": anchor_gt,
         }

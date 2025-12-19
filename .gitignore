@@ -171,3 +171,17 @@ launch_phigent.sh
 modify_weight.py
 *.npy
 epoch2sd.py
+work_dirs/
+dump_3d_teacher/
+npy_check_viz/
+spconv/
+pseudo_bev/
+vis/
+ckpts/
+*.pth
+*.pt
+*.ckpt
+teacher_dump/
+dump_3d_teacher/
+npy_check_viz/
+pseudo_bev

@@ -56,13 +56,32 @@ val_dataset_config = dict(
     phase='val'
 )
 
+# train_loader = dict(
+#     batch_size=batch_size,
+#     num_workers=8,
+#     shuffle=True
+# )
+
+# val_loader = dict(
+#     batch_size=batch_size,
+#     num_workers=4,
+# )
+
+
 train_loader = dict(
     batch_size=batch_size,
-    num_workers=2,
-    shuffle=True
+    shuffle=True,
+    num_workers=1,
+    pin_memory=False,
+    persistent_workers=False,
+    prefetch_factor=1,
 )
 
 val_loader = dict(
     batch_size=batch_size,
-    num_workers=2
+    shuffle=False,
+    num_workers=1,
+    pin_memory=False,
+    persistent_workers=False,
+    prefetch_factor=1,
 )

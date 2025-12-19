@@ -430,7 +430,12 @@ def save_gaussian(save_dir, gaussian, name, scalar=1.5, ignore_opa=False, filter
             xyz[..., 1], -xyz[..., 0], xyz[..., 2], 
             rstride=1, cstride=1, color=sem_cmap[pred[indx]], linewidth=0, alpha=opas[indx], shade=True)
 
-    plt.axis("equal")
+    try:
+        plt.axis("equal")
+    except NotImplementedError:
+        # Axes3D 不支援 equal，就忽略
+        pass
+
     # plt.gca().set_box_aspect([1, 1, 1])
     ax.grid(False)
     ax.set_axis_off()    
